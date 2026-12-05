@@ -31,11 +31,11 @@ const MIME_TYPES_HANDLER = {
 const manifestConfig = {
   manifest_version: 3,
   name: "VimDF",
-  version: "0.8.0",
+  version: "0.8.1",
   mime_types_handler: MIME_TYPES_HANDLER,
   description: "Navigate PDFs with Vim keybindings",
   author: { email: "tatsukamijo@icloud.com" },
-  permissions: ["declarativeNetRequest", "storage", "downloads", "tabs"],
+  permissions: ["declarativeNetRequest", "storage", "downloads"],
   host_permissions: ["<all_urls>"],
   // PDF.js 4.x decodes JBIG2 / JPEG2000 / OpenJPEG images via WebAssembly
   // modules. MV3's default CSP (`script-src 'self'`) blocks WASM compilation,
