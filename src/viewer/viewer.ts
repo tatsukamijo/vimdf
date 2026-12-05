@@ -39,6 +39,12 @@ import {
   enableDropToOpen,
   showLocalFilePanel,
 } from "./local-file";
+import {
+  startTextMirror,
+  type MirrorTarget,
+  type TextMirror,
+} from "./text-mirror";
+import { sendExternalLinksToTop } from "./link-target";
 
 GlobalWorkerOptions.workerSrc = new URL(
   "pdfjs-dist/build/pdf.worker.mjs",
@@ -71,6 +77,8 @@ export class Viewer extends Pane {
 
   pdfDocument: PDFDocumentProxy | null = null;
   pdfUrl: string = "";
+  /** The document's title as shown in the tab — metadata, else filename. */
+  docTitle: string = "";
   settings: Settings;
 
   /** The pane the status bar reports on: the focused one while split. */
@@ -207,6 +215,7 @@ export class Viewer extends Pane {
         // Non-URL input, leave blank.
       }
     }
+    this.docTitle = title;
     document.title = title ? `${title} — VimDF` : "VimDF";
   }
 
@@ -607,15 +616,22 @@ async function requestNativeBypass(file: string): Promise<boolean> {
  *      but `table`, returning HTTP 400), so the value is taken as the raw
  *      tail of the search string instead.
  *   2. **`chrome.mimeHandler`** (Chrome 151+) — no query string at all;
- *      Chrome hands us the already-fetched response. This is the path local
- *      PDFs take, since it needs no file-scheme grant.
+ *      Chrome hands us the already-fetched response. Every PDF opened as its
+ *      own tab arrives this way, web or local, as does one in an `<embed>`
+ *      or `<object>`. The service worker's `routeMode` decides what still
+ *      takes route 1 there (iframes, GitHub, mislabelled `.pdf` links).
  *
  * `chrome.mimeHandler` exists on 151+ regardless of how we were opened, so
  * the query string has to be checked first: a DNR-redirected page is not a
  * handler frame and has no stream to ask for.
  */
 type Resolved =
-  | { kind: "source"; source: PdfSource }
+  | {
+      kind: "source";
+      source: PdfSource;
+      /** Set on the MIME-handler route only: where this frame sits. */
+      stream?: MirrorTarget;
+    }
   /** Nothing to render, and nothing to offer — viewer.html opened bare. */
   | { kind: "none" }
   /** Deliberately given back to Chrome's viewer; this frame is going away. */
@@ -644,7 +660,14 @@ async function resolveSource(): Promise<Resolved> {
   // here rather than handing it to pdf.js, which would range-request it.
   try {
     const data = await (await fetch(stream.streamUrl)).arrayBuffer();
-    return { kind: "source", source: { data, identity: stream.originalUrl } };
+    return {
+      kind: "source",
+      // Without the fragment: `paper.pdf#page=3` is the same document as
+      // `paper.pdf`, and the `?file=` route never saw one, so marks and
+      // highlights saved there are keyed on the bare URL.
+      source: { data, identity: withoutFragment(stream.originalUrl) },
+      stream: { embedded: stream.embedded, url: stream.originalUrl },
+    };
   } catch (err) {
     // We've consumed our one shot at the bytes and have nothing to show.
     // Chrome's own viewer can still re-request the document, so give it back
@@ -654,6 +677,11 @@ async function resolveSource(): Promise<Resolved> {
     abortAndFallbackToNativeHandler();
     return { kind: "handed-back" };
   }
+}
+
+function withoutFragment(url: string): string {
+  const i = url.indexOf("#");
+  return i === -1 ? url : url.slice(0, i);
 }
 
 /** Case-insensitive lookup over `StreamInfo.responseHeaders`. */
@@ -668,14 +696,26 @@ function headerValue(
 }
 
 async function main(): Promise<void> {
-  const resolved = await resolveSource();
-  // The frame is being torn down by Chrome; don't paint anything over it.
-  if (resolved.kind === "handed-back") return;
-  const source = resolved.kind === "source" ? resolved.source : null;
-
+  // Theme first: on the MIME-handler route the whole file is read before
+  // anything else happens, and an unthemed frame is a white flash for the
+  // length of the download.
   const settings = await loadSettings();
   applyTheme(settings.theme);
   applyCustomStyles(settings);
+  document.getElementById("statusLeft")!.textContent = "Loading…";
+
+  const resolved = await resolveSource();
+  // The frame is being torn down by Chrome; nothing more to do in it.
+  if (resolved.kind === "handed-back") return;
+  const source = resolved.kind === "source" ? resolved.source : null;
+  const stream = resolved.kind === "source" ? resolved.stream : undefined;
+  // A full-tab PDF on the MIME-handler route: this frame is a child of
+  // Chrome's wrapper document, not the tab itself. `window.parent !== window`
+  // can't tell that from being embedded in a web page — only the stream can.
+  const inWrapper = stream !== undefined && stream.embedded === false;
+  // A link out of the PDF should take the tab there, not load the target
+  // inside this frame under the PDF's URL.
+  if (inWrapper) sendExternalLinksToTop(stream.url);
 
   const viewer = new Viewer(settings);
   const marks = new MarksStore(source?.identity ?? "");
@@ -688,7 +728,9 @@ async function main(): Promise<void> {
   // If we're embedded as a sub-frame, ask our content script in the parent
   // page to focus this iframe — cross-origin iframes can't grab focus on
   // themselves, so keys go to the host page's body until the user clicks
-  // the PDF. Top-level PDF tabs (no parent) skip this.
+  // the PDF. A `viewer.html?file=…` tab has no parent and skips this; a
+  // full-tab PDF on the MIME-handler route posts to Chrome's wrapper, which
+  // has no <iframe> for the content script to find, so nothing happens.
   if (window.parent !== window) {
     window.parent.postMessage("vimdf:loaded", "*");
   }
@@ -718,6 +760,7 @@ async function main(): Promise<void> {
   // Matching it back up keeps marks, highlights and last-page attached to the
   // document; any other file is its own document, keyed by name and size
   // because a picked File carries no path.
+  let mirror: TextMirror | null = null;
   const openFile = async (picked: File, expected?: string): Promise<void> => {
     const identity =
       expected && basename(expected) === picked.name
@@ -727,11 +770,19 @@ async function main(): Promise<void> {
           // keeps working. Size disambiguates same-named files.
           `vimdf-local:///${picked.size}/${encodeURIComponent(picked.name)}`;
     closeLocalFilePanel();
+    const before = viewer.pdfDocument;
     try {
       const data = await picked.arrayBuffer();
       await marks.retarget(identity);
       await viewer.load({ data, identity });
+      // The tab's URL names the document it was opened for, not this one.
+      // Only once the swap has happened: a file that fails to load leaves
+      // the original on screen, and readable.
+      mirror?.clear();
     } catch (err) {
+      // Failed after the swap: the original is gone from the screen all the
+      // same, so its text must not stay published.
+      if (viewer.pdfDocument !== before) mirror?.clear();
       document.getElementById("statusLeft")!.textContent =
         `Error reading ${picked.name}: ${String(err)}`;
     }
@@ -739,6 +790,7 @@ async function main(): Promise<void> {
   enableDropToOpen((picked) => void openFile(picked));
 
   if (!source) {
+    document.getElementById("statusLeft")!.textContent = "";
     // No `?file=` and no MIME-handler stream — viewer.html was opened on its
     // own. Offer the picker rather than a dead end.
     showLocalFilePanel({
@@ -753,6 +805,11 @@ async function main(): Promise<void> {
 
   try {
     await viewer.load(source);
+    // `pdfUrl` check: a file dropped while this was still loading has taken
+    // the viewer over, and its text must not be published at this URL.
+    if (inWrapper && viewer.pdfUrl === source.identity) {
+      mirror = startTextMirror(viewer, stream);
+    }
   } catch (err) {
     console.error("Failed to load PDF:", err);
     if (isLocal) {
@@ -784,10 +841,19 @@ async function main(): Promise<void> {
       // reload after. There the transient error message *is* the right
       // outcome: the next recompile reload lands back in VimDF.
       const topLevel = window.parent === window;
-      if (topLevel && (await requestNativeBypass(file))) return;
-      document.getElementById("statusLeft")!.textContent =
-        `Error loading PDF: ${String(err)} — the server answered with ` +
-        "something that isn't a PDF (login or bot check?). Reload to retry.";
+      if (topLevel && (await requestNativeBypass(file))) {
+        // If the browser downloads the answer instead of showing it, this
+        // page stays up — don't leave it claiming to be loading.
+        document.getElementById("statusLeft")!.textContent = "";
+        return;
+      }
+      document.getElementById("statusLeft")!.textContent = stream
+        ? // Chrome only routes `application/pdf` responses here, so this is
+          // not an interstitial — the bytes themselves are bad.
+          `Error loading PDF: ${String(err)} — the file is damaged or ` +
+          "incomplete. Reload to retry."
+        : `Error loading PDF: ${String(err)} — the server answered with ` +
+          "something that isn't a PDF (login or bot check?). Reload to retry.";
       return;
     }
     document.getElementById("statusLeft")!.textContent =

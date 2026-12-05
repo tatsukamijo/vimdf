@@ -5,6 +5,43 @@ All notable changes to VimDF will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-05
+
+### Added
+- **Other extensions can read the PDF you have open** (Chrome 151+). An AI
+  side panel such as Claude in Chrome used to see a VimDF tab as an
+  off-limits `chrome-extension://` page and had to go find the paper
+  elsewhere. Web PDFs now stay on their real URL, and VimDF publishes the
+  document's text — every page, plus its title and the page you are on —
+  into the tab where page-reading tools can pick it up
+  - Text only: Chrome still keeps other extensions out of the viewer
+    itself, so figures and layout stay invisible to them
+  - Never done for a PDF embedded in someone else's page, and withdrawn when
+    you drop a different file onto the viewer
+  - PDFs on GitHub, `.pdf` links a server labels as something other than
+    a PDF, PDFs served with `Content-Security-Policy: sandbox` (OpenReview
+    does this), and PDFs inside an `<iframe>` still open at the old
+    `viewer.html?file=…` address and stay unreadable to other extensions.
+    So do local files, unless both VimDF and the other extension have
+    "Allow access to file URLs" turned on
+
+### Changed
+- On Chrome 151+ a web PDF opens through VimDF's `application/pdf` handler
+  registration instead of a redirect, the way local files already did. The
+  address bar keeps the document's own URL, and reload, bookmarks and
+  "copy link" all refer to the PDF rather than to the extension
+  - The whole file is fetched before the first page appears, so a very large
+    PDF on a slow connection shows `Loading…` for longer than before
+  - A PDF the server marks as a download (`Content-Disposition:
+    attachment`) now downloads, as the server asked. So does an arXiv,
+    OpenReview or ACM link answered with a type other than
+    `application/pdf`
+- The **Open PDFs in VimDF** switch in Options now covers web PDFs too. It
+  only ever affected local files before — web PDFs kept opening in VimDF
+  with it off
+- On Chrome 151+, links out of a full-tab PDF navigate the tab rather than
+  the frame the viewer now sits in
+
 ## [0.7.1] - 2026-10-20
 
 ### Fixed

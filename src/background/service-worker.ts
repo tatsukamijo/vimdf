@@ -3,13 +3,16 @@
 // Registers dynamic declarativeNetRequest rules that redirect PDF requests
 // to our viewer. We use dynamic rules (not a static rule_resources file)
 // because the redirect target must include the extension ID, which is only
-// known at install time.
+// known at install time — and because which rules apply depends on whether
+// Chrome's MIME-handler route is available (see `routeMode`).
 
 // A `responseHeaders` rule condition (Chrome 128+). Not in @types/chrome
 // 0.0.270 yet, so we model the slice of HeaderInfo we actually use.
 interface ResponseHeaderMatch {
   header: string;
   values?: string[];
+  /** Matches when the header is present with a value outside these. */
+  excludedValues?: string[];
 }
 
 // PDF patterns we redirect to the viewer.
@@ -121,10 +124,9 @@ const REDIRECT_RULES: ReadonlyArray<{
   // and on by default for unpacked ones, which is why local PDFs work in a
   // dev build and not in the shipped extension.
   //
-  // On Chrome 151+ this rule is redundant: the `mime_types_handler`
+  // On Chrome 151+ this rule is not installed: the `mime_types_handler`
   // registration in vite.config.ts catches local PDFs with no grant at all.
-  // It stays for older Chromium (and for anyone who has already ticked the
-  // box), where it remains the only path.
+  // It stays for older Chromium, where it remains the only path.
   //
   // Mirrors the http rule's shape rather than anchoring `$` straight after
   // `.pdf`, so a cache-busted livereload URL (`paper.pdf?t=…`) and a deep
@@ -132,16 +134,208 @@ const REDIRECT_RULES: ReadonlyArray<{
   { regexFilter: "^file://[^?#]*\\.pdf([?#].*)?$", fileRef: "\\0" },
 ];
 
-async function ensureRedirectRules(): Promise<void> {
+// How PDFs reach the viewer on this browser.
+//
+//   - `legacy` — Chrome < 151, no `chrome.mimeHandler`. Every rule above
+//     redirects to `viewer.html?file=…`, as it always has.
+//   - `mime` — VimDF is the registered `application/pdf` handler and the user
+//     has it switched on. Chrome then opens a top-level PDF *at its own URL*,
+//     with the viewer in a frame inside a wrapper document, so the redirects
+//     for those navigations are not installed. That matters beyond a tidier
+//     address bar: a tab sitting on `chrome-extension://…` is off limits to
+//     every other extension, so nothing else (an AI side panel, a reader
+//     tool) can see the document. On its real URL the tab is an ordinary
+//     page, and text-mirror.ts can publish the PDF's text into it.
+//   - `off` — the handler exists but the user switched "Open PDFs in VimDF"
+//     off. No rules at all: redirecting behind that switch's back is what
+//     made it a no-op for web PDFs before.
+type RouteMode = "legacy" | "mime" | "off";
+
+interface MimeHandlerOptionsApi {
+  getMimeHandlerOptions?: (
+    mimeType: string,
+  ) => Promise<{ enabled?: boolean } | undefined>;
+}
+
+// The Options page's copy of its "Open PDFs in VimDF" switch, for a worker
+// that has `chrome.mimeHandler` but can't read the option through it.
+const HANDLER_ENABLED_KEY = "vimdf_pdf_handler_enabled";
+
+/** Throws when the handler exists but its state can't be read — the caller
+ *  then leaves the installed rules alone rather than guess. */
+async function routeMode(): Promise<RouteMode> {
+  const api = (chrome as unknown as { mimeHandler?: MimeHandlerOptionsApi })
+    .mimeHandler;
+  if (!api) return "legacy";
+  if (typeof api.getMimeHandlerOptions === "function") {
+    const options = await api.getMimeHandlerOptions("application/pdf");
+    return (options?.enabled ?? true) ? "mime" : "off";
+  }
+  const stored = await chrome.storage.local.get(HANDLER_ENABLED_KEY);
+  return stored[HANDLER_ENABLED_KEY] === false ? "off" : "mime";
+}
+
+type RedirectRule = (typeof REDIRECT_RULES)[number];
+type ResourceType = chrome.declarativeNetRequest.ResourceType;
+
+/** A rule as installed: what to match, in which frames, and where to send it. */
+interface InstalledRule {
+  rule: RedirectRule;
+  resourceTypes: ResourceType[];
+  /** `regexSubstitution`, in full. */
+  target: string;
+}
+
+const isGitHubRule = (r: RedirectRule): boolean =>
+  r.fileRef.startsWith("https://raw.githubusercontent.com/");
+const isScienceRule = (r: RedirectRule): boolean =>
+  r.regexFilter.includes("science\\.org");
+
+function rulesFor(mode: RouteMode): InstalledRule[] {
+  if (mode === "off") return [];
+
+  const { MAIN_FRAME, SUB_FRAME } = chrome.declarativeNetRequest.ResourceType;
   const viewerUrl = chrome.runtime.getURL("src/viewer/viewer.html");
+  const toViewer = (r: RedirectRule): string => `${viewerUrl}?file=${r.fileRef}`;
+
+  if (mode === "legacy") {
+    // MAIN_FRAME: a PDF opened as its own tab. SUB_FRAME: a PDF embedded
+    // in an <iframe> — e.g. a LaTeX live-preview server whose page is a
+    // thin HTML shell around `<iframe src="paper.pdf">`. Without
+    // SUB_FRAME those never reach VimDF: the rule only ever saw the
+    // (HTML) main frame, so the iframe kept Chrome's built-in viewer.
+    return REDIRECT_RULES.map((rule) => ({
+      rule,
+      resourceTypes: [MAIN_FRAME, SUB_FRAME],
+      target: toViewer(rule),
+    }));
+  }
+
+  const out: InstalledRule[] = [];
+  for (const rule of REDIRECT_RULES) {
+    // Local files go to the MIME handler, which needs no file-access grant.
+    if (rule.regexFilter.startsWith("^file:")) continue;
+
+    if (isGitHubRule(rule)) {
+      // raw.githubusercontent.com answers `application/octet-stream` with
+      // `nosniff`, so Chrome never offers it to a PDF handler. The viewer
+      // has to fetch it itself, in every mode.
+      out.push({
+        rule,
+        resourceTypes: [MAIN_FRAME, SUB_FRAME],
+        target: toViewer(rule),
+      });
+      continue;
+    }
+
+    if (isScienceRule(rule)) {
+      // Top-level: send the HTML wrappers to the raw PDF and let the MIME
+      // handler pick that up. `/doi/pdf/` itself is left out of the filter
+      // here — it *is* the target, and a rule must not match its own output.
+      out.push({
+        rule: {
+          ...rule,
+          regexFilter:
+            "^(https?://(?:www\\.)?science\\.org/doi/)(?:reader|epdf)(/.+)$",
+        },
+        resourceTypes: [MAIN_FRAME],
+        target: rule.fileRef,
+      });
+      out.push({ rule, resourceTypes: [SUB_FRAME], target: toViewer(rule) });
+      continue;
+    }
+
+    // Everything else is a plain "this is a PDF" rule. Top-level navigations
+    // are the MIME handler's now; iframes keep the redirect, which preserves
+    // how embedded PDFs behave (focus hand-off, livereload) exactly.
+    out.push({ rule, resourceTypes: [SUB_FRAME], target: toViewer(rule) });
+  }
+
+  // What the handler never sees. Chrome offers it `application/pdf`
+  // responses and nothing else, while the legacy rules caught a `.pdf` URL
+  // whatever it was served as — so without these two, such links would turn
+  // into downloads. Both still land on `viewer.html?file=…`.
+  const notADownload: ResponseHeaderMatch[] = [
+    { header: "content-disposition", values: ["attachment*"] },
+  ];
+  // A `.pdf` path served as anything else: a generic binary type (object
+  // stores, dev servers, GitHub's raw host), a "force download" type, no
+  // type at all. HTML is left alone — that is a bot check or a login page,
+  // and it has to render.
+  out.push({
+    rule: {
+      regexFilter: "^https?://[^?#]*\\.pdf([?#].*)?$",
+      fileRef: "\\0",
+      excludedResponseHeaders: [
+        {
+          header: "content-type",
+          values: ["application/pdf*", "text/html*", "application/xhtml*"],
+        },
+        ...notADownload,
+      ],
+    },
+    resourceTypes: [MAIN_FRAME],
+    target: `${viewerUrl}?file=\\0`,
+  });
+  // A PDF served with `Content-Security-Policy: sandbox`. Chromium won't
+  // start an extension's MIME handler in a sandboxed document: the
+  // navigation dies with ERR_BLOCKED_BY_CLIENT ("This page has been
+  // blocked") instead of reaching the viewer. OpenReview sends this header
+  // on every /pdf, so without this rule its PDF button lands on an error
+  // page. Such PDFs keep the old `viewer.html?file=…` route — the viewer
+  // fetches the bytes itself, where the CSP doesn't apply.
+  //
+  // DNR has no AND across headers, so the two halves are split:
+  // `responseHeaders` picks the sandboxed responses, and
+  // `excludedResponseHeaders` drops those whose type isn't PDF (an HTML page
+  // with a sandbox CSP has to render natively).
+  out.push({
+    rule: {
+      regexFilter: "^https?://.+",
+      fileRef: "\\0",
+      responseHeaders: [
+        // Contains-match: the directive can sit anywhere in the policy, and
+        // a site may send it as its own header or joined to another. A
+        // false positive only means a PDF opens at the extension URL.
+        { header: "content-security-policy", values: ["*sandbox*"] },
+      ],
+      excludedResponseHeaders: [
+        {
+          header: "content-type",
+          excludedValues: ["application/pdf*", "application/x-pdf*"],
+        },
+        ...notADownload,
+      ],
+    },
+    resourceTypes: [MAIN_FRAME],
+    target: `${viewerUrl}?file=\\0`,
+  });
+  // The legacy spelling of the PDF type, at any URL.
+  out.push({
+    rule: {
+      regexFilter: "^https?://.+",
+      fileRef: "\\0",
+      responseHeaders: [
+        { header: "content-type", values: ["application/x-pdf*"] },
+      ],
+      excludedResponseHeaders: notADownload,
+    },
+    resourceTypes: [MAIN_FRAME],
+    target: `${viewerUrl}?file=\\0`,
+  });
+  return out;
+}
+
+async function ensureRedirectRules(): Promise<void> {
+  const mode = await routeMode();
 
   const existing = await chrome.declarativeNetRequest.getDynamicRules();
   const removeRuleIds = existing.map((r) => r.id);
 
   const toDnrRules = (
-    rules: ReadonlyArray<(typeof REDIRECT_RULES)[number]>,
+    rules: ReadonlyArray<InstalledRule>,
   ): chrome.declarativeNetRequest.Rule[] =>
-    rules.map((rule, idx) => {
+    rules.map(({ rule, resourceTypes, target }, idx) => {
       const condition: chrome.declarativeNetRequest.RuleCondition = {
         regexFilter: rule.regexFilter,
         // Pinned rather than left to the default. Every rule here writes its
@@ -149,15 +343,7 @@ async function ensureRedirectRules(): Promise<void> {
         // `Report.PDF` is a real filename. The default flipped to false in
         // Chrome 118; stating it keeps behaviour identical on older builds.
         isUrlFilterCaseSensitive: false,
-        // MAIN_FRAME: a PDF opened as its own tab. SUB_FRAME: a PDF embedded
-        // in an <iframe> — e.g. a LaTeX live-preview server whose page is a
-        // thin HTML shell around `<iframe src="paper.pdf">`. Without
-        // SUB_FRAME those never reach VimDF: the rule only ever saw the
-        // (HTML) main frame, so the iframe kept Chrome's built-in viewer.
-        resourceTypes: [
-          chrome.declarativeNetRequest.ResourceType.MAIN_FRAME,
-          chrome.declarativeNetRequest.ResourceType.SUB_FRAME,
-        ],
+        resourceTypes,
       };
       if (rule.responseHeaders || rule.excludedResponseHeaders) {
         // Neither `responseHeaders` nor `excludedResponseHeaders` is in
@@ -179,20 +365,23 @@ async function ensureRedirectRules(): Promise<void> {
         priority: rule.priority ?? 1,
         action: {
           type: chrome.declarativeNetRequest.RuleActionType.REDIRECT,
-          redirect: {
-            regexSubstitution: `${viewerUrl}?file=${rule.fileRef}`,
-          },
+          redirect: { regexSubstitution: target },
         },
         condition,
       };
     });
 
+  const rules = rulesFor(mode);
   try {
     await chrome.declarativeNetRequest.updateDynamicRules({
       removeRuleIds,
-      addRules: toDnrRules(REDIRECT_RULES),
+      addRules: toDnrRules(rules),
     });
   } catch (err) {
+    // Only the legacy route can meet a Chrome too old for these conditions;
+    // anywhere else a failure is a real one, and falling back would quietly
+    // install the wrong rule set.
+    if (mode !== "legacy") throw err;
     // A `responseHeaders` condition needs Chrome 128+. On older Chrome the
     // whole batch is rejected (updateDynamicRules is atomic and leaves the
     // rule set untouched on failure), so retry with just the URL-pattern
@@ -204,13 +393,31 @@ async function ensureRedirectRules(): Promise<void> {
     );
     await chrome.declarativeNetRequest.updateDynamicRules({
       removeRuleIds,
-      addRules: toDnrRules(REDIRECT_RULES.filter((r) => !r.responseHeaders)),
+      addRules: toDnrRules(rules.filter((r) => !r.rule.responseHeaders)),
     });
   }
 }
 
+// Each run removes every rule and adds the set back, so two overlapping runs
+// could interleave into a half-installed set. Queue them.
+let rulesQueue: Promise<unknown> = Promise.resolve();
+/** Resolves to whether the rule set now matches the current route. */
+function reconcileRules(): Promise<boolean> {
+  const run = (): Promise<boolean> =>
+    ensureRedirectRules().then(
+      () => true,
+      (err) => {
+        console.warn("VimDF: failed to install redirect rules:", err);
+        return false;
+      },
+    );
+  const result = rulesQueue.then(run, run);
+  rulesQueue = result;
+  return result;
+}
+
 chrome.runtime.onInstalled.addListener((details) => {
-  void ensureRedirectRules();
+  void reconcileRules();
   if (details.reason === "install") {
     void chrome.storage.local.set({ vimdf_show_conflict_warning: true });
   } else if (details.reason === "update") {
@@ -222,8 +429,12 @@ chrome.runtime.onInstalled.addListener((details) => {
   }
 });
 chrome.runtime.onStartup.addListener(() => {
-  void ensureRedirectRules();
+  void reconcileRules();
 });
+// Dynamic rules outlive the worker, and which set is right depends on state
+// that can change without either event above firing (the Options switch, a
+// Chrome update that adds the handler API). Re-derive on every worker start.
+void reconcileRules();
 
 // ---------------------------------------------------------------------------
 // One-shot interception bypass.
@@ -414,6 +625,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       },
     );
     return true; // keep the channel open for the async sendResponse
+  }
+  // The Options page flipped "Open PDFs in VimDF". Chrome has no event for
+  // that, and the rule set depends on it, so the page tells us. The switch
+  // state is re-read here rather than trusted from the message.
+  if (msg && typeof msg === "object" && msg.type === "vimdf.handlerChanged") {
+    void reconcileRules().then(sendResponse);
+    return true;
   }
   return false;
 });
