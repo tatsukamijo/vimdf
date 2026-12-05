@@ -1,9 +1,11 @@
 import {
   EventBus,
+  LinkTarget,
   PDFFindController,
   PDFLinkService,
   PDFViewer,
 } from "pdfjs-dist/web/pdf_viewer.mjs";
+import { externalLinksGoToTop } from "./link-target";
 
 export const MIN_SCALE = 0.25;
 export const MAX_SCALE = 10;
@@ -72,6 +74,9 @@ export abstract class Pane {
       // the user's current zoom — XYZ/Fit dests with explicit scales otherwise
       // snap the view to page-width on every jump.
       ignoreDestinationZoom: true,
+      externalLinkTarget: externalLinksGoToTop()
+        ? LinkTarget.TOP
+        : LinkTarget.NONE,
     });
     this.findController = opts.withFind
       ? new PDFFindController({

@@ -11,7 +11,9 @@ import { viteStaticCopy } from "vite-plugin-static-copy";
 //     (Chromium's RulesetManager::ShouldEvaluateRulesetForRequest returns
 //     early on the file scheme), and that box is OFF by default for every
 //     Web Store install. A MIME handler is exempt from it.
-//   - The address bar keeps the real URL instead of `viewer.html?file=…`.
+//   - The address bar keeps the real URL instead of `viewer.html?file=…`,
+//     which also leaves the tab readable by other extensions — a
+//     `chrome-extension://` tab is off limits to all of them.
 //   - Chrome hands us the response it already fetched, so no second request
 //     — which is what makes POST-delivered and single-use URLs work.
 //
@@ -29,7 +31,7 @@ const MIME_TYPES_HANDLER = {
 const manifestConfig = {
   manifest_version: 3,
   name: "VimDF",
-  version: "0.7.1",
+  version: "0.8.0",
   mime_types_handler: MIME_TYPES_HANDLER,
   description: "Navigate PDFs with Vim keybindings",
   author: { email: "tatsukamijo@icloud.com" },
@@ -54,6 +56,10 @@ const manifestConfig = {
   // the host page focused and j/k just scroll the host until the user
   // clicks into the PDF. Covered by the existing `<all_urls>` host
   // permission, so this adds no new install-time warning.
+  //
+  // It is also the receiving end of the text mirror: in the wrapper document
+  // Chrome shows for a MIME-handled PDF, it lays the document's text out
+  // where other extensions can read it (see src/viewer/text-mirror.ts).
   content_scripts: [
     {
       matches: ["<all_urls>"],

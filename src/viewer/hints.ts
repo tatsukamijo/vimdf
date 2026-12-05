@@ -9,6 +9,7 @@
  *  - Intercepts keystrokes until a unique match fires, or the user bails.
  */
 
+import { externalLinksGoToTop, newTabUrl } from "./link-target";
 import type { Pane } from "./pane";
 
 const HINT_CHARS = "sadfjkleincmpgh";
@@ -178,13 +179,13 @@ export class HintController {
 
   private follow(link: HTMLAnchorElement, newTab: boolean): void {
     if (newTab) {
-      window.open(link.href, "_blank", "noopener");
+      window.open(newTabUrl(link), "_blank", "noopener");
       return;
     }
     // PDF.js internal-destination links rely on their own click handler, so
     // fire a synthetic click rather than navigating directly.
     const prevTarget = link.target;
-    link.target = "";
+    link.target = externalLinksGoToTop() ? "_top" : "";
     link.click();
     link.target = prevTarget;
   }

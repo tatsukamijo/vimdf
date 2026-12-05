@@ -368,9 +368,26 @@ openExtensionsPageBtn.addEventListener("click", () => {
 });
 
 pdfHandlerEnabled.addEventListener("change", () => {
-  void setPdfHandlingEnabled(pdfHandlerEnabled.checked).then(() =>
-    flashStatus(pdfHandlerEnabled.checked ? "VimDF handles PDFs" : "Handing PDFs to Chrome"),
-  );
+  const enabled = pdfHandlerEnabled.checked;
+  void setPdfHandlingEnabled(enabled)
+    // The service worker's redirect rules follow this switch and Chrome has
+    // no event for it, so tell the worker — and keep a copy it can read in
+    // case the handler API isn't exposed to it.
+    .then(() => chrome.storage.local.set({ vimdf_pdf_handler_enabled: enabled }))
+    .then(() => chrome.runtime.sendMessage({ type: "vimdf.handlerChanged" }))
+    .then(
+      (ok) => ok === true,
+      () => false,
+    )
+    .then((ok) =>
+      flashStatus(
+        !ok
+          ? "Couldn't apply — reload VimDF and try again"
+          : enabled
+            ? "VimDF handles PDFs"
+            : "Handing PDFs to Chrome",
+      ),
+    );
 });
 
 async function refreshLocalFileStatus(): Promise<void> {

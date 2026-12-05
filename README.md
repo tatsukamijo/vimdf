@@ -113,7 +113,7 @@ Settings live in the extension's Options page (right-click the toolbar icon → 
 On **Chrome 151+**, VimDF registers itself as the browser's handler for
 `application/pdf`, so PDFs on your disk open in VimDF with nothing to
 configure. The Options page has an **Open PDFs in VimDF** switch if you ever
-want them back in Chrome's viewer.
+want PDFs — local and web — back in Chrome's viewer.
 
 On **older builds** the only route to a `file://` URL is the
 **Allow access to file URLs** checkbox on VimDF's `chrome://extensions` card.
@@ -125,6 +125,25 @@ VimDF now says so, and offers a way to the checkbox.
 Either way, you can always **drop a PDF onto the viewer** or pick one from
 the prompt. Reading a file you hand over directly needs no permission at all,
 and the document keeps its marks, highlights and last page.
+
+### Using an AI side panel (Claude in Chrome, …) with a PDF
+
+Chrome does not let one extension look inside another's pages, so a
+page-reading assistant cannot see into the viewer itself. On **Chrome 151+**
+VimDF works around that: a web PDF stays on its own URL, and VimDF copies the
+document's text — all pages, the title, and which page you are on — into the
+tab, off-screen, where such tools read it like any web page. Open the side
+panel on a PDF and ask away.
+
+- It is the **text** only. Figures, equations rendered as images, and layout
+  are not visible to the assistant.
+- Nothing leaves your machine because of this; the text sits in the tab, and
+  only tools you have allowed to read that tab see it. It is not done for
+  PDFs embedded inside another site's page.
+- PDFs on GitHub, `.pdf` links a server labels as something other than a
+  PDF, and PDFs inside an `<iframe>` still open at a `chrome-extension://`
+  address and stay unreadable. Local files are readable only if both VimDF
+  and the assistant have **Allow access to file URLs** turned on.
 
 ## 🛠 Development
 
@@ -138,7 +157,7 @@ The codebase is roughly:
 
 ```
 src/
-├── background/service-worker.ts   # DNR rule to intercept PDF navigations
+├── background/service-worker.ts   # DNR rules to intercept PDF navigations
 ├── common/settings.ts             # chrome.storage.sync schema + migrations
 ├── options/                       # options page (HTML/CSS/TS)
 └── viewer/                        # the viewer itself
